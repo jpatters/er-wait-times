@@ -1,0 +1,16 @@
+{
+  "name": "er-wait-times-scraper",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Headless-browser helper that clears the site's bot challenge",
+  "main": "browser.js",
+  "bin": {
+    "er-wait-times-scrape": "browser.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "patchright": "1.64.3"
+  }
+}
