@@ -50,13 +50,27 @@ func main() {
 	}
 	defer file.Close()
 	log.SetOutput(file)
+	record(locations, fetch, insert)
+}
+
+// record fetches each location's wait times and inserts them, logging any
+// error and moving on to the next location.
+func record(locations []string, fetch func(string) (*Response, error), insert func(*Response) error) {
 	for _, loc := range locations {
 		result, err := fetch(loc)
 		if err != nil {
 			log.Println(err)
+			continue
 		}
 
-		_, err = db.NamedExec(`
+		if err := insert(result); err != nil {
+			log.Println(err)
+		}
+	}
+}
+
+func insert(result *Response) error {
+	_, err := db.NamedExec(`
 			INSERT INTO waittime (
 				location,
 				patients_in_waiting_room_count,
@@ -90,11 +104,7 @@ func main() {
 				:patients_waiting_transfer_count,
 				:created_at
 			)`, result)
-
-		if err != nil {
-			log.Println(err)
-		}
-	}
+	return err
 }
 
 func fetch(location string) (*Response, error) {
