@@ -31,12 +31,14 @@ COPY --from=builder /app/ermon /root/ermon
 ENV PROFILE_DIR=/root/.chrome-profile
 VOLUME /root/.chrome-profile
 
+# Debian's cron starts jobs with an empty environment, so the container's
+# variables (DB_*, PROFILE_DIR) are saved at startup and loaded by the job.
 RUN printf '%s\n' \
   'SHELL=/bin/sh' \
   'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
-  '0 * * * * root cd /root && /root/ermon >> /proc/1/fd/1 2>> /proc/1/fd/2' \
+  '0 * * * * root . /root/container.env && cd /root && /root/ermon >> /proc/1/fd/1 2>> /proc/1/fd/2' \
   > /etc/cron.d/ermon \
  && chmod 0644 /etc/cron.d/ermon
 
 EXPOSE 8081
-CMD ["cron", "-f"]
+CMD ["sh", "-c", "umask 077 && export -p > /root/container.env && exec cron -f"]
