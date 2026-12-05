@@ -3,3 +3,5 @@ token.json
 *.log
 ermon
 .worktrees/
+.chrome-profile/
+scraper/node_modules

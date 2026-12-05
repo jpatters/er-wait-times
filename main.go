@@ -3,12 +3,15 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -20,6 +23,23 @@ var endpoint = "https://wdf.princeedwardisland.ca/api/workflow"
 var locations = []string{
 	"QEH",
 	"PCH",
+}
+
+// userAgent identifies this collector to the site. The bot manager challenges
+// Go's default "Go-http-client" agent outright, and naming ourselves with a
+// contact URL is also the thing to do when polling someone else's server.
+var userAgent = "er-wait-times/1.0 (+https://github.com/jpatters/er-wait-times)"
+
+// helperCommand starts the headless-browser helper, which clears the site's
+// JavaScript challenge and returns the workflow JSON for one location.
+var helperCommand = func(location string) *exec.Cmd {
+	return exec.Command("node", "scraper/browser.js", location)
+}
+
+// fetchViaBrowser retrieves a location's wait times through the browser helper.
+// It is a variable so tests can stand in for the real browser.
+var fetchViaBrowser = func(location string) ([]byte, error) {
+	return fetchViaBrowserHelper(location)
 }
 
 var db *sqlx.DB
@@ -107,28 +127,83 @@ func insert(result *Response) error {
 	return err
 }
 
+// fetch retrieves one location's wait times. It tries a plain HTTP request
+// first and falls back to a real browser whenever the site answers with
+// anything other than usable wait-time data, which is what happens when the
+// bot manager decides this client is a robot.
 func fetch(location string) (*Response, error) {
 	reqBody := buildRequest(location)
 
 	buf := new(bytes.Buffer)
-	err := json.NewEncoder(buf).Encode(reqBody)
+	if err := json.NewEncoder(buf).Encode(reqBody); err != nil {
+		return nil, err
+	}
+
+	result, err := fetchDirect(endpoint, buf)
+	if err == nil {
+		result.Location = location
+		return result, nil
+	}
+	log.Printf("%s: %v; retrying through the browser helper", location, err)
+
+	body, err := fetchViaBrowser(location)
 	if err != nil {
 		return nil, err
 	}
 
-	res, err := doPost(endpoint, buf)
+	result, err = parseWorkflow(body)
 	if err != nil {
 		return nil, err
 	}
-
-	result, err := parseResponse(res)
-	if err != nil {
-		return nil, err
-	}
-
 	result.Location = location
 
 	return result, nil
+}
+
+func fetchDirect(url string, data io.Reader) (*Response, error) {
+	res, err := doPost(url, data)
+	if err != nil {
+		return nil, err
+	}
+
+	return parseResponse(res)
+}
+
+// fetchViaBrowserHelper runs the browser helper and returns the workflow JSON
+// it retrieved.
+func fetchViaBrowserHelper(location string) ([]byte, error) {
+	cmd := helperCommand(location)
+
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	stdout, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("browser helper failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+
+	out := &helperOutput{}
+	if err := json.Unmarshal(stdout, out); err != nil {
+		return nil, fmt.Errorf("browser helper returned unparseable output: %w", err)
+	}
+
+	if !out.OK {
+		reason := out.Error
+		if reason == "" {
+			reason = fmt.Sprintf("status %d", out.Status)
+		}
+		return nil, fmt.Errorf("browser helper could not retrieve wait times: %s", reason)
+	}
+
+	return out.Body, nil
+}
+
+// helperOutput is the envelope the browser helper prints on stdout.
+type helperOutput struct {
+	OK     bool            `json:"ok"`
+	Status int             `json:"status"`
+	Error  string          `json:"error"`
+	Body   json.RawMessage `json:"body"`
 }
 
 type Request struct {
@@ -160,17 +235,26 @@ func buildRequest(location string) Request {
 	}
 }
 
-func doPost(endpoint string, data io.Reader) (*http.Response, error) {
+func doPost(url string, data io.Reader) (*http.Response, error) {
 	client := http.Client{
-		Timeout: time.Second * 10, // Timeout after 2 seconds
+		Timeout: time.Second * 30,
+		// A blocked client is answered with a redirect into the bot challenge.
+		// Following it would only download the challenge page, so stop here and
+		// let the caller hand the location to the browser helper instead.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
-	req, err := http.NewRequest(http.MethodPost, endpoint, data)
+	req, err := http.NewRequest(http.MethodPost, url, data)
 	if err != nil {
 		return nil, err
 	}
 
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept-Language", "en-CA,en;q=0.9")
+	req.Header.Set("User-Agent", userAgent)
 
 	return client.Do(req)
 }
@@ -214,21 +298,36 @@ func parseResponse(res *http.Response) (*Response, error) {
 		defer res.Body.Close()
 	}
 
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("site answered with status %d", res.StatusCode)
+	}
+
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
 		return nil, err
 	}
 
+	return parseWorkflow(body)
+}
+
+// parseWorkflow turns the site's workflow JSON into a row. It reports an error
+// rather than a zero value when the payload carries no wait-time table, so a
+// challenge page can never be stored as a row of zeroes.
+func parseWorkflow(body []byte) (*Response, error) {
 	rawResponse := &RawResponse{}
-	err = json.Unmarshal(body, &rawResponse)
-	if err != nil {
+	if err := json.Unmarshal(body, rawResponse); err != nil {
 		return nil, err
 	}
 
 	loc, _ := time.LoadLocation("America/Halifax")
 	response := &Response{}
+	found := false
 	for _, obj := range rawResponse.Data {
 		if obj.Type == "TableV2" {
+			if !tableShapeOK(obj) {
+				return nil, errors.New("wait-time table is missing rows or cells")
+			}
+			found = true
 			response.PatientsInWaitingRoom = unsafeStringtoInt(obj.Children[1].Children[1].Data.Text)
 			response.MostUrgentCount = unsafeStringtoInt(obj.Children[2].Children[1].Data.Text)
 			response.MostUrgentTime = obj.Children[2].Children[2].Data.Text
@@ -246,7 +345,32 @@ func parseResponse(res *http.Response) (*Response, error) {
 		}
 	}
 
+	if !found {
+		return nil, errors.New("response carries no wait-time table")
+	}
+
 	return response, nil
+}
+
+// tableShapeOK reports whether the table carries every row and cell the parser
+// reads. A partially rendered table is rejected here rather than panicking on a
+// missing child.
+func tableShapeOK(table TableElement) bool {
+	const rows = 8
+	if len(table.Children) < rows {
+		return false
+	}
+
+	needed := []struct{ row, cells int }{
+		{1, 2}, {2, 3}, {3, 3}, {4, 3}, {5, 2}, {7, 2},
+	}
+	for _, n := range needed {
+		if len(table.Children[n.row].Children) < n.cells {
+			return false
+		}
+	}
+
+	return true
 }
 
 func stringToInt(str string) int {
