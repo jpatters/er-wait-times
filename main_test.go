@@ -403,3 +403,31 @@ func TestParseWorkflowRejectsATableWithMissingCells(t *testing.T) {
 		t.Fatal("expected an error for a table whose rows have no cells")
 	}
 }
+
+func TestSelectLocationsDefaultsToEveryLocation(t *testing.T) {
+	got, err := selectLocations(nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []string{"QEH", "PCH"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestSelectLocationsUsesOnlyTheLocationsNamed(t *testing.T) {
+	got, err := selectLocations([]string{"PCH"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []string{"PCH"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestSelectLocationsRejectsAnUnknownLocation(t *testing.T) {
+	if _, err := selectLocations([]string{"QEH", "XYZ"}); err == nil {
+		t.Error("expected an error for an unknown location")
+	}
+}

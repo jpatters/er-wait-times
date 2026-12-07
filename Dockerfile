@@ -31,12 +31,15 @@ COPY --from=builder /app/ermon /root/ermon
 ENV PROFILE_DIR=/root/.chrome-profile
 VOLUME /root/.chrome-profile
 
+# The hospitals are scraped 15 minutes apart: back-to-back requests from the
+# same browser session failed far more often at the site's bot manager.
 # Debian's cron starts jobs with an empty environment, so the container's
 # variables (DB_*, PROFILE_DIR) are saved at startup and loaded by the job.
 RUN printf '%s\n' \
   'SHELL=/bin/sh' \
   'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
-  '0 * * * * root . /root/container.env && cd /root && /root/ermon >> /proc/1/fd/1 2>> /proc/1/fd/2' \
+  '0 * * * * root . /root/container.env && cd /root && /root/ermon QEH >> /proc/1/fd/1 2>> /proc/1/fd/2' \
+  '15 * * * * root . /root/container.env && cd /root && /root/ermon PCH >> /proc/1/fd/1 2>> /proc/1/fd/2' \
   > /etc/cron.d/ermon \
  && chmod 0644 /etc/cron.d/ermon
 

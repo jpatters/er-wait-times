@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -52,7 +53,11 @@ var (
 )
 
 func main() {
-	var err error
+	selected, err := selectLocations(os.Args[1:])
+	if err != nil {
+		log.Fatalln(err)
+	}
+
 	db, err = sqlx.Connect("postgres", fmt.Sprintf("host=%s password=%s user=%s dbname=%s sslmode=require options=%s", dbHost, dbPassword, dbUser, dbName, dbOptions))
 	if err != nil {
 		log.Fatalln(err)
@@ -70,7 +75,21 @@ func main() {
 	}
 	defer file.Close()
 	log.SetOutput(file)
-	record(locations, fetch, insert)
+	record(selected, fetch, insert)
+}
+
+// selectLocations returns the locations named on the command line, or every
+// location when none is named.
+func selectLocations(args []string) ([]string, error) {
+	if len(args) == 0 {
+		return locations, nil
+	}
+	for _, arg := range args {
+		if !slices.Contains(locations, arg) {
+			return nil, fmt.Errorf("unknown location %q, want one of %v", arg, locations)
+		}
+	}
+	return args, nil
 }
 
 // record fetches each location's wait times and inserts them, logging any
